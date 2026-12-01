@@ -1,5 +1,6 @@
 import AppKit
 import Monitor
+import Combine
 
 let defaultIconSize: CGFloat = 18
 let defaultIcon = NSImage(named: "ViberMenuBarIcon")!
@@ -26,6 +27,7 @@ class StatusBarController: NSObject {
     private var isDark = false
     private var latestBadgeText = ""
     private let badgeOverlay = BadgeOverlayView()
+    private var dockStatusSubscription: AnyCancellable?
     public var statusItem: NSStatusItem!
     public var monitoredApp: MonitoredApp? {
         didSet {
@@ -37,6 +39,14 @@ class StatusBarController: NSObject {
     override init() {
         super.init()
         setupStatusBar()
+        dockStatusSubscription = MonitorService.dockReadStatus.sink { [weak self] status in
+            guard let self = self else { return }
+            if status != .readable {
+                // Keep the launch shortcut available and avoid showing an old count.
+                self.updateBadgeText(nil, force: true)
+            }
+            self.statusItem.button?.toolTip = "Viber Notifier — \(self.monitoringStatusText); click to open Viber; right-click for options"
+        }
     }
 
     func setupStatusBar(icon: NSImage? = nil) {
@@ -73,11 +83,13 @@ class StatusBarController: NSObject {
         let isOptionKeyHolding = NSEvent.modifierFlags.contains(.option)
         if isRightClick || isOptionKeyHolding {
             let menu = NSMenu()
-            if !AXIsProcessTrusted() {
-                let permissionItem = menu.addItem(withTitle: "Allow Accessibility Access…", action: #selector(openAccessibilitySettings), keyEquivalent: "")
+            let monitoringItem = menu.addItem(withTitle: monitoringStatusText, action: nil, keyEquivalent: "")
+            monitoringItem.isEnabled = false
+            if MonitorService.dockReadStatus.value == .unavailable {
+                let permissionItem = menu.addItem(withTitle: "Set Up Badge Access…", action: #selector(showBadgeAccessGuidance), keyEquivalent: "")
                 permissionItem.target = self
-                menu.addItem(.separator())
             }
+            menu.addItem(.separator())
             let quitItem = menu.addItem(withTitle: "Quit Viber Notifier", action: #selector(quit), keyEquivalent: "q")
             quitItem.target = self
             if let button = statusItem.button {
@@ -88,6 +100,27 @@ class StatusBarController: NSObject {
         } else if let bundleId = monitoredApp?.bundleId,
                   let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
             NSWorkspace.shared.open(url)
+        }
+    }
+
+    private var monitoringStatusText: String {
+        switch MonitorService.dockReadStatus.value {
+        case .checking: return "Checking Dock badge access…"
+        case .readable: return "Badge monitoring is working"
+        case .appNotInDock: return "Viber icon is not in the Dock"
+        case .unavailable: return "Cannot read the Dock badge"
+        case .dockNotRunning: return "Waiting for the Dock"
+        }
+    }
+
+    @objc private func showBadgeAccessGuidance() {
+        let alert = NSAlert()
+        alert.messageText = "Allow access to Viber’s Dock badge"
+        alert.informativeText = "Viber Notifier reads the unread badge from the Dock. If macOS offers access to specific apps, select Dock. If Dock-only access is unavailable, you can enable broader Accessibility access for Viber Notifier. Opening Viber works without this permission. Badge monitoring retries automatically."
+        alert.addButton(withTitle: "Open Accessibility Settings")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn {
+            openAccessibilitySettings()
         }
     }
 
@@ -114,6 +147,10 @@ class StatusBarController: NSObject {
         MonitorService.observe(appName: appName, bundleIdentifier: app.bundleId) { [weak self] badge in
             let appRunning = MonitorService.isMonitoredAppRunning(bundleIdentifier: app.bundleId)
             let appIsNotRunningAndIconShouldBeHidden = AppSettings.hideWhenAppNotRunning && !appRunning
+            guard MonitorService.dockReadStatus.value == .readable else {
+                self?.updateBadgeText(nil, force: true)
+                return
+            }
             let badgeIsEmptyAndIconShouldBeHidden = AppSettings.hideWhenNothingComing && (badge.isNil || badge?.isEmpty == true)
 
             if appIsNotRunningAndIconShouldBeHidden || badgeIsEmptyAndIconShouldBeHidden {

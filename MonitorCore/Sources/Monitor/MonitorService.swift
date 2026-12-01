@@ -3,8 +3,22 @@ import Combine
 
 let checkInterval: TimeInterval = 1.0
 
+public enum DockReadStatus: Equatable {
+    case checking
+    case readable
+    case appNotInDock
+    case unavailable
+    case dockNotRunning
+}
+
 public struct MonitorService {
+    public static let dockReadStatus = CurrentValueSubject<DockReadStatus, Never>(.checking)
     public static let observerStatus = PassthroughSubject<Bool, Never>()
+    // Injectable system calls keep permission and Dock restart handling testable.
+    static var dockProcessIdentifier: () -> pid_t? = {
+        NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").last?.processIdentifier
+    }
+    static var copyAttributeValue = AXUIElementCopyAttributeValue
     private static var observedAppInfos: [String: ObservedAppInfo] = [:]
     private static var timer: Timer?
     private static var wakeObserver: NSObjectProtocol?
@@ -41,12 +55,6 @@ public struct MonitorService {
         observedAppInfos.removeValue(forKey: appName)
     }
 
-    public static func openMonitoredApp(appName: String) {
-        if let cachedTargetAppElement = observedAppInfos[appName]?.appElement {
-            AXUIElementPerformAction(cachedTargetAppElement, kAXPressAction as CFString)
-        }
-    }
-
     public static func isMonitoredAppRunning(bundleIdentifier: String) -> Bool {
         !NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).isEmpty
     }
@@ -71,26 +79,28 @@ public struct MonitorService {
         }
     }
 
-    private static func refreshBadges() {
-        let pid = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").last?.processIdentifier
+    static func refreshBadges() {
+        let pid = dockProcessIdentifier()
         if pid != dockPID {
             resetDockConnection()
             dockPID = pid
         }
         guard let pid = pid else {
-            observerStatus.send(false)
+            publishStatus(.dockNotRunning)
             return
         }
+        // Notifications only invalidate the cache. Polling works without them.
         if dockObserver == nil {
             attachDockObserver(pid: pid)
-            observerStatus.send(dockObserver != nil)
         }
 
+        var updates: [() -> Void] = []
+        var status: DockReadStatus = .readable
         for (name, info) in observedAppInfos {
             if let element = info.appElement {
                 do {
                     let badge = try readAttribute("AXStatusLabel" as CFString, from: element)
-                    info.onBadgeUpdate(badge as? String)
+                    updates.append { info.onBadgeUpdate(badge as? String) }
                     continue
                 } catch {
                     observedAppInfos[name]?.appElement = nil
@@ -100,12 +110,25 @@ public struct MonitorService {
                 let element = try findAppElement(appName: name, bundleIdentifier: info.bundleIdentifier, pid: pid)
                 let badge = try element.flatMap { try readAttribute("AXStatusLabel" as CFString, from: $0) }
                 observedAppInfos[name]?.appElement = element
-                info.onBadgeUpdate(badge as? String)
+                updates.append { info.onBadgeUpdate(badge as? String) }
+                if element == nil && status != .unavailable {
+                    status = .appNotInDock
+                }
             } catch {
-                // The Dock snapshot is incomplete. Keep the displayed count and retry next tick.
-                continue
+                // A failed read is not an empty badge. Retry automatically next tick.
+                status = .unavailable
             }
         }
+        if !observedAppInfos.isEmpty {
+            publishStatus(status)
+            updates.forEach { $0() }
+        }
+    }
+
+    private static func publishStatus(_ status: DockReadStatus) {
+        guard dockReadStatus.value != status else { return }
+        dockReadStatus.send(status)
+        observerStatus.send(status == .readable || status == .appNotInDock)
     }
 
     private static func attachDockObserver(pid: pid_t) {
@@ -164,7 +187,7 @@ public struct MonitorService {
 
     private static func readAttribute(_ attribute: CFString, from element: AXUIElement) throws -> CFTypeRef? {
         var value: CFTypeRef?
-        switch AXUIElementCopyAttributeValue(element, attribute, &value) {
+        switch copyAttributeValue(element, attribute, &value) {
         case .success:
             return value
         case .noValue, .attributeUnsupported:
